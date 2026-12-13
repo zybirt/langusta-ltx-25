@@ -1,0 +1,2 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:sha-255b8a65e85d4a6a76a81314e4e18a2ae281ca6a
+COPY handler.py /opt/serverless/handler.py
