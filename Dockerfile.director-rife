@@ -1,0 +1,5 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:negative-prompt-test
+COPY handler.py /opt/serverless/handler.py
+COPY custom_nodes/langusta_rife_timing/ /opt/comfyui-baked/custom_nodes/langusta_rife_timing/
+COPY serverless-entrypoint.sh /opt/serverless/entrypoint.sh
+RUN chmod +x /opt/serverless/entrypoint.sh
