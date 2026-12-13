@@ -12,7 +12,7 @@ Job input:
     "images":   ["https://... or base64"],         # optional, fills LoadImage nodes in id order
     "audio_url": "https://langusta.app/...wav",    # optional Director lipsync
     "audio_file": "dialogue.wav",                 # alternative to audio_url, under audio directory
-    "lipsync": true, "auto_duration": true, "audio_start": 0.25,
+    "lipsync": true, "auto_duration": true, "audio_start": 0.25, "audio_end_padding": 0.25,
     "vl_preset": "LTX › NSFW Loop",                # optional QwenVL preset override
     "enhance":  false,                             # optional, skips the QwenVL (passthrough)
     "image_size": "1344x768",                      # optional explicit size
@@ -313,24 +313,35 @@ def _prepare_director_audio(job, graph):
     if fps != 24:
         raise ValueError("External audio currently supports 24 FPS only")
     delay = float(job.get("audio_start", 0.25))
+    padding = float(job.get("audio_end_padding", 0.25))
     if not math.isfinite(delay) or not 0 <= delay <= 5:
         raise ValueError("audio_start must be between 0 and 5 seconds")
+    if not math.isfinite(padding) or not 0 <= padding <= 5:
+        raise ValueError("audio_end_padding must be between 0 and 5 seconds")
     data = _read_audio_source(job)
     duration = _audio_seconds(data)
-    start_frame = round(delay * fps)
+    # Round up each component to preserve the requested minimum pauses and
+    # never trim speech. Director itself rounds video length to 8n+1.
+    start_frame = math.ceil(delay * fps - 1e-6)
     audio_frames = math.ceil(duration * fps - 1e-6)
-    needed = start_frame + audio_frames
+    padding_frames = math.ceil(padding * fps - 1e-6)
+    needed = start_frame + audio_frames + padding_frames
     if job.get("auto_duration") is True or job.get("seconds") is None:
-        # Keep the proven five-second minimum and integer seconds.
-        seconds = max(5, math.ceil((needed + fps * 0.25) / fps))
+        requested = needed
     else:
         seconds = float(job["seconds"])
-        if not math.isfinite(seconds) or not seconds.is_integer():
-            raise ValueError("seconds must be a whole number for external audio")
-        seconds = int(seconds)
-    if not 5 <= seconds <= 20 or needed > seconds * fps:
-        raise ValueError("External audio requires a 5–20 second video that fits the recording")
-    job = dict(job, seconds=seconds, fps=fps)
+        if not math.isfinite(seconds) or not 0 < seconds <= 20:
+            raise ValueError("seconds must be greater than 0 and at most 20")
+        requested = math.ceil(seconds * fps - 1e-6)
+        if requested < needed:
+            raise ValueError("Requested duration does not fit audio and pauses")
+    if requested > 20 * fps:
+        raise ValueError("External audio and pauses must fit within 20 seconds")
+    frames = ((max(1, requested) - 1 + 7) // 8) * 8 + 1
+    job = dict(job, seconds=frames / fps, fps=fps)
+    print(f"[handler] external audio: {duration:.3f}s; start={start_frame} frames; "
+          f"speech={audio_frames}; trailing={frames-start_frame-audio_frames}; "
+          f"video={frames} frames ({frames/fps:.3f}s)", flush=True)
     job.setdefault("enhance", False)
     job.setdefault("upscale", False)
     job.setdefault("rife", False)
