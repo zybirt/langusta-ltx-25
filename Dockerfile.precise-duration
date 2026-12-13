@@ -1,0 +1,2 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:boot-diagnostics
+COPY handler.py /opt/serverless/handler.py
