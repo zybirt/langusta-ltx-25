@@ -103,7 +103,14 @@ The example URLs are placeholders. Alternatively, replace `audio_url` with `audi
 - The original Base64 / `params` path and non-audio workflows remain available. Do not mix external audio with conflicting manual node overrides. Workflow topology is checked against the tested Director node IDs; the upstream workflow is synced at boot and may change.
 - Audio is preserved as the source for the video; audio encoding/resampling may change the bytes. Lip synchronization quality must be verified on GPU before production use.
 
-CPU regression tests: `python -m unittest discover -s tests -v`. Tests that decode WAV require PyAV (already used by Director). No GPU or RunPod SDK is required for these tests.
+### Director postprocessing (opt-in)
+
+- `"rife": true, "rife_multiplier": 2` inserts the baked TensorRT RIFE 4.25 model after VAE decoding. Multipliers 2, 3 and 4 are supported; at 24 FPS they produce 48, 72 and 96 FPS. Omit RIFE or set it false to leave the graph unchanged.
+- The Director timebase and audio link are left untouched. The timing node verifies RIFE's frame count and repeats the final frame M-1 times, so N source frames at F FPS become N*M frames at F*M FPS. This is postprocessing, not a change to the number of diffusion steps.
+- Optional `"upscale": true` adds a pixel-space TensorRT upscaler, default `"upscale_model": "2xLexicaRRDBNet"` and `"upscale_target": "2K"`. Targets: 2x, 3x, 4x, 1080p, 2K, 4K. If both are enabled, interpolate at source resolution before pixel upscaling. The existing latent upscaler remains independent.
+- Both toggles default to false for Director; other workflows retain their previous behavior. First use can download weights and compile a TensorRT engine. Output memory and file size increase; test short clips first. These changes require real GPU testing, and RIFE cannot repair existing motion discontinuities.
+
+CPU regression tests: `python -m unittest discover -s tests -v`. WAV tests require PyAV and timing tests require PyTorch (CPU is sufficient). No GPU or RunPod SDK is required for these tests.
 
 ## Custom nodes baked in
 
