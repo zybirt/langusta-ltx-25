@@ -81,6 +81,7 @@ Use the Director with one still and a pre-recorded WAV or MP3. The worker downlo
     "lipsync": true,
     "auto_duration": true,
     "audio_start": 0.25,
+    "audio_end_padding": 0.25,
     "image_size": "768x1344",
     "fps": 24,
     "enhance": false,
@@ -93,8 +94,8 @@ Use the Director with one still and a pre-recorded WAV or MP3. The worker downlo
 The example URLs are placeholders. Alternatively, replace `audio_url` with `audio_file: "dialogue.wav"` after uploading the file to `/runpod-volume/audio/` on the attached network volume.
 
 - Provide exactly one audio source and one image. `lipsync` defaults to enabled when a source is provided.
-- External audio currently supports 24 FPS, videos of 5–20 whole seconds, and a 10 MiB audio file limit. `audio_start` is measured in seconds (0–5, default 0.25).
-- If `auto_duration` is true or `seconds` is omitted, the worker rounds up to whole seconds, with a five-second minimum and a short trailing silence allowance. Otherwise the recording must fit within the requested duration.
+- External audio supports 24 FPS and a 10 MiB audio file limit. `audio_start` and `audio_end_padding` are independent minimum pauses in seconds (0–5 each, default 0.25 each).
+- If `auto_duration` is true or `seconds` is omitted, each pause and the recording are rounded up to frames, then the total is rounded up to the nearest valid LTX frame count (8n+1). There is no five-second minimum. Otherwise fractional `seconds` is accepted, provided the recording and both pauses fit before grid alignment. The requested timeline is capped at 20 seconds before grid alignment (up to 481 frames at 24 FPS). Actual output duration and quality require GPU verification.
 - `LANGUSTA_AUDIO_HOSTS` is a comma-separated operator-controlled list of trusted HTTPS hostnames (default: `langusta.app`). Redirects are rejected. Only list hosts you control/trust; this is not a general-purpose URL sandbox. `LANGUSTA_AUDIO_DIR` defaults to `/runpod-volume/audio`.
 - The original Base64 / `params` path and non-audio workflows remain available. Do not mix external audio with conflicting manual node overrides. Workflow topology is checked against the tested Director node IDs; the upstream workflow is synced at boot and may change.
 - Audio is preserved as the source for the video; audio encoding/resampling may change the bytes. Lip synchronization quality must be verified on GPU before production use.
