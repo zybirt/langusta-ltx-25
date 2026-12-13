@@ -13,6 +13,7 @@ Job input:
     "audio_url": "https://langusta.app/...wav",    # optional Director lipsync
     "audio_file": "dialogue.wav",                 # alternative to audio_url, under audio directory
     "lipsync": true, "auto_duration": true, "audio_start": 0.25, "audio_end_padding": 0.25,
+    "first_frame": "https://...", "last_frame": "https://...", "loop": true,  # optional Director guides
     "vl_preset": "LTX › NSFW Loop",                # optional QwenVL preset override
     "enhance":  false,                             # optional, skips the QwenVL (passthrough)
     "image_size": "1344x768",                      # optional explicit size
@@ -297,23 +298,54 @@ def _audio_seconds(data):
     return seconds
 
 
+def _director_audio_frames(job):
+    """Resolve first/last references without changing the existing images API."""
+    images = job.get("images", [])
+    if not isinstance(images, list) or len(images) > 2:
+        raise ValueError("External audio requires one or two reference images")
+    if any(not isinstance(v, str) or not v.strip() for v in images):
+        raise ValueError("Reference images must be nonempty URL or base64 strings")
+    first = job.get("first_frame")
+    last = job.get("last_frame")
+    for key, value in (("first_frame", first), ("last_frame", last)):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{key} must be a nonempty URL or base64 string")
+    if images and first is not None and first != images[0]:
+        raise ValueError("first_frame conflicts with images[0]")
+    if len(images) == 2 and last is not None and last != images[1]:
+        raise ValueError("last_frame conflicts with images[1]")
+    first = first if first is not None else (images[0] if images else None)
+    last = last if last is not None else (images[1] if len(images) == 2 else None)
+    if first is None:
+        raise ValueError("External audio requires a first reference image")
+    loop = job.get("loop", False)
+    if not isinstance(loop, bool):
+        raise ValueError("loop must be a boolean")
+    if loop:
+        if last is not None and last != first:
+            raise ValueError("loop=true requires the last reference to match the first")
+        last = first
+    return first, last
+
+
 def _prepare_director_audio(job, graph):
-    """Opt-in single-image lipsync. Return a copied job and timeline settings."""
+    """Opt-in Director lipsync with optional final frame conditioning."""
     if not (job.get("audio_url") or job.get("audio_file") or job.get("lipsync")):
+        if any(k in job for k in ("first_frame", "last_frame", "loop")):
+            raise ValueError("first_frame, last_frame and loop currently require Director external audio")
         return job, None
     if job.get("lipsync") is False:
         raise ValueError("External audio requires lipsync enabled")
     if not any(n.get("class_type") == "LTXDirector" for n in graph.values()):
         raise ValueError("External audio requires the LTX Director workflow")
-    if not isinstance(job.get("images"), list) or len(job["images"]) != 1:
-        raise ValueError("External audio currently requires exactly one image")
+    first, last = _director_audio_frames(job)
     if job.get("segment_seconds"):
         raise ValueError("segment_seconds is not supported with external audio")
     fps = job.get("fps", 24)
     if fps != 24:
         raise ValueError("External audio currently supports 24 FPS only")
     delay = float(job.get("audio_start", 0.25))
-    padding = float(job.get("audio_end_padding", 0.25))
+    padding = float(job.get("audio_end_padding", 1.0 if last is not None else 0.25))
     if not math.isfinite(delay) or not 0 <= delay <= 5:
         raise ValueError("audio_start must be between 0 and 5 seconds")
     if not math.isfinite(padding) or not 0 <= padding <= 5:
@@ -338,7 +370,11 @@ def _prepare_director_audio(job, graph):
     if requested > 20 * fps:
         raise ValueError("External audio and pauses must fit within 20 seconds")
     frames = ((max(1, requested) - 1 + 7) // 8) * 8 + 1
-    job = dict(job, seconds=frames / fps, fps=fps)
+    if last is not None and frames < 9:
+        raise ValueError("First/last frame conditioning requires at least 9 frames")
+    # Keep a single starting image for the legacy patch pass; the timeline
+    # builder inserts the final reference explicitly at the last pixel frame.
+    job = dict(job, seconds=frames / fps, fps=fps, images=[first], last_frame=last)
     print(f"[handler] external audio: {duration:.3f}s; start={start_frame} frames; "
           f"speech={audio_frames}; trailing={frames-start_frame-audio_frames}; "
           f"video={frames} frames ({frames/fps:.3f}s)", flush=True)
@@ -685,6 +721,26 @@ def _build_director_timeline(prompt, job, audio=None):
         td["inpaint_audio"] = False
         td["motionTrackEnabled"] = False
         segments[0]["prompt"] = texts[0] if texts else str(job.get("prompt") or "")
+        last = job.get("last_frame")
+        if last is not None:
+            # One continuous timeline: split after speech (at least one frame
+            # for the final segment). isEndFrame places its guide at N-1.
+            first_length = min(start - 1, max(1, audio["start"] + audio["length"]))
+            last_name = names[0] if last == images[0] else _upload(
+                f"{base}_last.png", _media_bytes(last))
+            segments[0]["length"] = first_length
+            segments.append({
+                "id": f"fhend{uuid.uuid4().hex[:6]}",
+                "start": first_length, "length": start - first_length,
+                "prompt": texts[1] if len(texts) > 1 else (
+                    "The characters smoothly settle into the final reference pose. "
+                    "Stable camera, natural movement, consistent identities and lighting."
+                ),
+                "type": "image", "imageFile": last_name,
+                "imageB64": f"/api/view?filename={last_name}&type=input",
+                "isEndFrame": True,
+            })
+            print(f"[handler] first/last guides: frames 0 and {start - 1}", flush=True)
         size = re.fullmatch(r"(\d+)\s*x\s*(\d+)", str(job["image_size"]))
         if not size:
             raise ValueError("image_size must be WIDTHxHEIGHT for external audio")
@@ -692,7 +748,7 @@ def _build_director_timeline(prompt, job, audio=None):
         if min(width, height) < 32 or max(width, height) > 2048 or width % 32 or height % 32:
             raise ValueError("External audio dimensions must be multiples of 32, at most 2048")
         inp.update(use_custom_audio=True, inpaint_audio=False, override_audio=False,
-                   use_custom_motion=False, guide_strength="1.0",
+                   use_custom_motion=False, guide_strength="1.0,1.0" if last is not None else "1.0",
                    custom_width=width, custom_height=height,
                    global_prompt=td["global_prompt"], start_frame=0, start_second=0,
                    end_frame=start, end_second=start / fps, duration_seconds=start / fps)
