@@ -23,6 +23,10 @@ rm -f "$PREP_DONE"
         cp -a "$BAKED/." "$COMFYUI_DIR/"
     fi
 
+    # Refresh the lightweight Langusta node even if the workspace was retained.
+    mkdir -p "$COMFYUI_DIR/custom_nodes/langusta_rife_timing"
+    cp -a "$BAKED/custom_nodes/langusta_rife_timing/." "$COMFYUI_DIR/custom_nodes/langusta_rife_timing/"
+
     # Models live on the RunPod network volume — populated once by
     # populate-volume.sh, shared across every serverless worker.
     cat > "$COMFYUI_DIR/extra_model_paths.yaml" << 'YAML'
