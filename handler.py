@@ -90,12 +90,27 @@ _BOOT_DONE = threading.Event()
 _BOOT_ERR = None
 
 
+def _report_boot_log(log_path, reason):
+    # The child process writes to a local file, not RunPod's console. Expose a
+    # bounded tail on startup failure so the actual error survives scale-to-zero.
+    print(f"[handler] ComfyUI startup diagnostic: {reason}", flush=True)
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 32768))
+            tail = f.read().decode("utf-8", errors="replace")
+        for line in tail.splitlines()[-100:]:
+            print(f"[comfy-boot] {line}", flush=True)
+    except OSError as exc:
+        print(f"[handler] unable to read ComfyUI boot log: {exc}", flush=True)
+
+
 def _boot_comfy():
     # Extra flags come from COMFYUI_EXTRA_ARGS (space-separated). Keep the
     # default empty: --fast/--use-sage-attention/--async-offload corrupt the
     # int8-convrot stacks (flat garbage output).
     cmd = [
-        "python3", "main.py",
+        "python3", "-u", "main.py",
         "--listen", "127.0.0.1", "--port", "8188",
         "--disable-auto-launch",
         # triton kernels (kitchen) — safe on the int8-convrot stacks (NOT in the
@@ -104,17 +119,32 @@ def _boot_comfy():
         # weights into flat garbage.
         "--enable-triton-backend",
     ] + os.environ.get("COMFYUI_EXTRA_ARGS", "").split()
-    comfy_log = open("/workspace/comfy.log", "ab", buffering=0)
-    proc = subprocess.Popen(cmd, cwd=COMFY_DIR, stdout=comfy_log, stderr=subprocess.STDOUT)
-    deadline = time.time() + 600
-    while time.time() < deadline:
+    log_path = "/workspace/comfy.log"
+    print(f"[handler] booting ComfyUI from {COMFY_DIR}; "
+          f"python={shutil.which('python3')}; prep_done={os.path.exists(PREP_DONE)}; "
+          f"workspace_free_gib={shutil.disk_usage('/workspace').free / 2**30:.1f}", flush=True)
+    with open(log_path, "ab", buffering=0) as comfy_log:
+        proc = subprocess.Popen(cmd, cwd=COMFY_DIR, stdout=comfy_log, stderr=subprocess.STDOUT)
+    started = time.monotonic()
+    deadline = started + 600
+    next_report = started + 30
+    last_error = "no readiness response"
+    while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError("ComfyUI exited during boot")
+            _report_boot_log(log_path, f"process exited with code {proc.returncode}")
+            raise RuntimeError(f"ComfyUI exited during boot (code {proc.returncode})")
         try:
             _http("/system_stats", timeout=5)
+            print(f"[handler] ComfyUI ready after {time.monotonic() - started:.1f}s", flush=True)
             return proc
-        except Exception:
+        except Exception as exc:
+            last_error = str(exc)
+            now = time.monotonic()
+            if now >= next_report:
+                _report_boot_log(log_path, f"waiting {now - started:.0f}s; readiness: {last_error}")
+                next_report = now + 60
             time.sleep(2)
+    _report_boot_log(log_path, f"600s timeout; last readiness error: {last_error}")
     raise RuntimeError("ComfyUI did not become ready in 600s")
 
 
