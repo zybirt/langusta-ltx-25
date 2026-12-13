@@ -67,6 +67,40 @@ A production-ready [Runpod Serverless](https://docs.runpod.io/serverless/overvie
 - **RelayVSR** (`RelayVSR-x2.json`): `video` = input clip (required); output is exactly 2x, frames/audio pass through — no prompt needed
 - `upscale` / `rife` — TensorRT post chain · `"action": "health"` — status + workflow list, no generation
 
+## Langusta: external audio / lipsync (experimental)
+
+Use the Director with one still and a pre-recorded WAV or MP3. The worker downloads the recording internally and feeds the same audio to both generation stages and the final video. No Base64 is required in the API request.
+
+```json
+{
+  "input": {
+    "workflow": "LTX25-Director.json",
+    "prompt": "The male receptionist speaks in sync with the supplied audio. The guest listens silently. Static camera.",
+    "images": ["https://langusta.app/media/cover/example.png"],
+    "audio_url": "https://langusta.app/media/audio/dialogue.wav",
+    "lipsync": true,
+    "auto_duration": true,
+    "audio_start": 0.25,
+    "image_size": "768x1344",
+    "fps": 24,
+    "enhance": false,
+    "upscale": false,
+    "rife": false
+  }
+}
+```
+
+The example URLs are placeholders. Alternatively, replace `audio_url` with `audio_file: "dialogue.wav"` after uploading the file to `/runpod-volume/audio/` on the attached network volume.
+
+- Provide exactly one audio source and one image. `lipsync` defaults to enabled when a source is provided.
+- External audio currently supports 24 FPS, videos of 5–20 whole seconds, and a 10 MiB audio file limit. `audio_start` is measured in seconds (0–5, default 0.25).
+- If `auto_duration` is true or `seconds` is omitted, the worker rounds up to whole seconds, with a five-second minimum and a short trailing silence allowance. Otherwise the recording must fit within the requested duration.
+- `LANGUSTA_AUDIO_HOSTS` is a comma-separated operator-controlled list of trusted HTTPS hostnames (default: `langusta.app`). Redirects are rejected. Only list hosts you control/trust; this is not a general-purpose URL sandbox. `LANGUSTA_AUDIO_DIR` defaults to `/runpod-volume/audio`.
+- The original Base64 / `params` path and non-audio workflows remain available. Do not mix external audio with conflicting manual node overrides. Workflow topology is checked against the tested Director node IDs; the upstream workflow is synced at boot and may change.
+- Audio is preserved as the source for the video; audio encoding/resampling may change the bytes. Lip synchronization quality must be verified on GPU before production use.
+
+CPU regression tests: `python -m unittest discover -s tests -v`. Tests that decode WAV require PyAV (already used by Director). No GPU or RunPod SDK is required for these tests.
+
 ## Custom nodes baked in
 
 `ComfyUI-VideoHelperSuite` · `ComfyUI-Easy-Use` · `ComfyUI-QwenVL-Mod` · `ComfyUI-RIFE-TensorRT-Auto` · `ComfyUI-Upscaler-TensorRT-Auto` · `ComfyUI-TagForge` · `ComfyUI-PerfectVideoResolution` · `ComfyUI-Pixaroma` · `ComfyUI-KJNodes` · `ComfyUI-LTX-Director-Enhanced`
