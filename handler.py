@@ -806,6 +806,75 @@ def _apply_director_negative(prompt, job):
     return prompt
 
 
+def _apply_director_postprocessing(prompt, job):
+    """Opt-in Director RIFE/upscale; leave non-Director workflows unchanged."""
+    if not any(n.get("class_type") == "LTXDirector" for n in prompt.values()):
+        return prompt
+    for key in ("rife", "upscale"):
+        if key in job and type(job[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    use_rife = job.get("rife", False)
+    use_upscale = job.get("upscale", False)
+    if not (use_rife or use_upscale):
+        return prompt
+    director = prompt.get("724", {})
+    video = prompt.get("148:2", {})
+    inp = video.get("inputs", {})
+    if (director.get("class_type") != "LTXDirector"
+            or video.get("class_type") != "CreateVideo"
+            or inp.get("images") != ["148:1", 0]
+            or prompt.get("148:1", {}).get("class_type") != "VAEDecodeTiled"
+            or inp.get("fps") != ["724", 6]):
+        raise ValueError("Director graph changed; review postprocessing wiring")
+    multiplier = job.get("rife_multiplier", 2)
+    if use_rife and (type(multiplier) is not int or multiplier not in (2, 3, 4)):
+        raise ValueError("rife_multiplier must be 2, 3 or 4")
+    nodes = {}
+    frames = inp["images"]
+    original_frames = frames
+    if use_rife:
+        nodes["langusta_rife_model"] = {
+            "class_type": "AutoLoadRifeTensorrtModel",
+            "inputs": {"model": "rife425_ensemble_False_scale_1_sim",
+                       "precision": "fp16", "resolution_profile": "large",
+                       "batch_size": 1}}
+        nodes["langusta_rife"] = {
+            "class_type": "AutoRifeTensorrt",
+            "inputs": {"frames": frames, "rife_trt_model": ["langusta_rife_model", 0],
+                       "clear_cache_after_n_frames": 100, "multiplier": multiplier,
+                       "keep_model_loaded": False, "batch_size": 1, "multiplier_list": ""}}
+        frames = ["langusta_rife", 0]
+    if use_upscale:
+        target = job.get("upscale_target", "2K")
+        if target not in ("2x", "3x", "4x", "1080p", "2K", "4K"):
+            raise ValueError("unsupported Director upscale_target")
+        nodes["langusta_upscale_model"] = {
+            "class_type": "LoadUpscalerTensorrtModel",
+            "inputs": {"model": job.get("upscale_model", "2xLexicaRRDBNet"),
+                       "precision": "fp16", "batch_size": 1}}
+        nodes["langusta_upscale"] = {
+            "class_type": "UpscalerTensorrt",
+            "inputs": {"images": frames, "upscaler_trt_model": ["langusta_upscale_model", 0],
+                       "resize_to": target, "batch_size": 1}}
+        frames = ["langusta_upscale", 0]
+    if use_rife:
+        # RIFE emits (N-1)*M+1 frames. Repeat the last frame M-1 times
+        # and multiply output FPS only; the Director/audio timeline stays intact.
+        nodes["langusta_rife_timing"] = {
+            "class_type": "LangustaRifeTiming",
+            "inputs": {"images": frames, "original_images": original_frames,
+                       "fps": inp["fps"], "multiplier": multiplier}}
+        frames = ["langusta_rife_timing", 0]
+    if set(nodes).intersection(prompt):
+        raise ValueError("Director postprocessing node ID collision")
+    prompt.update(nodes)
+    inp["images"] = frames
+    if use_rife:
+        inp["fps"] = ["langusta_rife_timing", 1]
+    print(f"[handler] Director postprocessing: RIFE={use_rife}, multiplier={multiplier if use_rife else 1}, upscale={use_upscale}", flush=True)
+    return prompt
+
+
 def _apply_node_params(prompt, params):
     """Apply generic {node_id:widget} patches, after the built-in passes."""
     for key, value in (params or {}).items():
@@ -1145,6 +1214,7 @@ async def handler(job):
     prompt = _apply_node_params(prompt, inputs.get("params"))
     prompt = _inject_loras(prompt, inputs.get("loras"))
     prompt = _apply_director_negative(prompt, inputs)
+    prompt = _apply_director_postprocessing(prompt, inputs)
     print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
     started = time.time()
     comfy_log = Path("/workspace/comfy.log")
