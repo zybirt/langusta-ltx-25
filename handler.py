@@ -765,6 +765,47 @@ def _build_director_timeline(prompt, job, audio=None):
     print(f"[handler] director timeline: {len(segments)} segments, {start} frames", flush=True)
     return prompt
 
+def _apply_director_negative(prompt, job):
+    """Opt-in video-only NAG for the distilled Director (keep CFG at 1)."""
+    negative = job.get("negative_prompt")
+    if negative is None or negative == "":
+        return prompt
+    if not isinstance(negative, str) or not negative.strip() or len(negative) > 4000:
+        raise ValueError("negative_prompt must be nonempty text up to 4000 characters")
+    director = prompt.get("724", {})
+    if director.get("class_type") != "LTXDirector":
+        raise ValueError("negative_prompt currently requires the LTX Director workflow")
+    inp = director["inputs"]
+    model, clip = inp.get("model"), inp.get("clip")
+    for link in (model, clip):
+        if not isinstance(link, list) or len(link) != 2 or str(link[0]) not in prompt:
+            raise ValueError("Director model/CLIP wiring changed; review negative prompt support")
+    for nid in ("146:28", "147:17"):
+        guider = prompt.get(nid, {})
+        if guider.get("class_type") != "CFGGuider" or guider.get("inputs", {}).get("cfg") != 1:
+            raise ValueError("Director negative_prompt requires both CFG guiders at 1")
+    scale = float(job.get("nag_scale", 5.0))
+    alpha = float(job.get("nag_alpha", 0.25))
+    tau = float(job.get("nag_tau", 2.5))
+    if not all(math.isfinite(x) for x in (scale, alpha, tau)) or not (
+            1 <= scale <= 20 and 0 < alpha <= 1 and 0 < tau <= 10):
+        raise ValueError("NAG requires scale 1–20, alpha (0,1], tau (0,10]")
+    enc_id, nag_id = "langusta_negative_text", "langusta_video_nag"
+    if enc_id in prompt or nag_id in prompt:
+        raise ValueError("Negative prompt node ID collision")
+    prompt[enc_id] = {"class_type": "CLIPTextEncode",
+                      "inputs": {"clip": clip, "text": negative.strip()}}
+    # Must precede Director: its PromptRelay wraps existing attention patches.
+    # Do not set nag_cond_audio, so audio attention is not directly modified.
+    prompt[nag_id] = {"class_type": "LTX2_NAG",
+                      "inputs": {"model": model, "nag_cond_video": [enc_id, 0],
+                                 "nag_scale": scale, "nag_alpha": alpha,
+                                 "nag_tau": tau, "inplace": True}}
+    inp["model"] = [nag_id, 0]
+    print(f"[handler] video-only NAG enabled: scale={scale}, alpha={alpha}, tau={tau}", flush=True)
+    return prompt
+
+
 def _apply_node_params(prompt, params):
     """Apply generic {node_id:widget} patches, after the built-in passes."""
     for key, value in (params or {}).items():
@@ -1103,6 +1144,7 @@ async def handler(job):
     prompt = await asyncio.to_thread(_build_director_timeline, prompt, inputs, audio)
     prompt = _apply_node_params(prompt, inputs.get("params"))
     prompt = _inject_loras(prompt, inputs.get("loras"))
+    prompt = _apply_director_negative(prompt, inputs)
     print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
     started = time.time()
     comfy_log = Path("/workspace/comfy.log")
