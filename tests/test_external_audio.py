@@ -43,7 +43,7 @@ class AudioTests(unittest.TestCase):
              patch.object(h, "_audio_seconds", return_value=2.057):
             prepared, audio = h._prepare_director_audio(j, g)
         self.assertNotIn("seconds", j)
-        self.assertEqual(prepared["seconds"], 5)
+        self.assertEqual(prepared["seconds"], 65 / 24)
         self.assertEqual(audio["start"], 6)
         self.assertEqual(audio["length"], 50)
         self.assertEqual(base64.b64decode(audio["audioB64"]), b"recording")
@@ -52,9 +52,11 @@ class AudioTests(unittest.TestCase):
             h._build_director_timeline(g, prepared, audio)
         inputs = g["724"]["inputs"]
         td = json.loads(inputs["timeline_data"])
-        self.assertEqual(inputs["duration_frames"], 120)
-        self.assertEqual(inputs["end_frame"], 120)
-        self.assertEqual(inputs["duration_seconds"], 5)
+        self.assertEqual(inputs["duration_frames"], 65)
+        self.assertEqual(inputs["end_frame"], 65)
+        self.assertEqual(inputs["duration_seconds"], 65 / 24)
+        self.assertEqual(td["normalDurationFrames"], 65)
+        self.assertEqual(td["segments"][0]["length"], 65)
         self.assertFalse(inputs["inpaint_audio"])
         self.assertTrue(inputs["use_custom_audio"])
         self.assertFalse(inputs["enhance"])
@@ -64,6 +66,37 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(td["segments"][0]["imageFile"], "image.png")
         self.assertEqual(g["147:18"]["inputs"]["audio_latent"], ["724", 3])
         self.assertEqual(g["148:2"]["inputs"]["audio"], ["724", 7])
+
+    def test_short_recordings(self):
+        for duration, frames in [(1, 41), (2, 65), (2.057, 65), (3, 89), (4, 113)]:
+            with self.subTest(duration=duration), \
+                 patch.object(h, "_read_audio_source", return_value=b"recording"), \
+                 patch.object(h, "_audio_seconds", return_value=duration):
+                prepared, audio = h._prepare_director_audio(job(auto_duration=True), graph())
+                self.assertEqual(round(prepared["seconds"] * 24), frames)
+                self.assertEqual((frames - 1) % 8, 0)
+                self.assertGreaterEqual(frames - audio["start"] - audio["length"], 6)
+
+    def test_custom_pauses_and_fractional_duration(self):
+        with patch.object(h, "_read_audio_source", return_value=b"recording"), \
+             patch.object(h, "_audio_seconds", return_value=2.057):
+            prepared, audio = h._prepare_director_audio(
+                job(audio_start=0, audio_end_padding=0), graph())
+            self.assertEqual(round(prepared["seconds"] * 24), 57)
+            self.assertEqual(audio["start"], 0)
+            prepared, audio = h._prepare_director_audio(
+                job(audio_start=0.1, audio_end_padding=0.5), graph())
+            self.assertEqual(audio["start"], 3)
+            self.assertEqual(round(prepared["seconds"] * 24), 65)
+            prepared, _ = h._prepare_director_audio(job(seconds=3.1), graph())
+            self.assertEqual(round(prepared["seconds"] * 24), 81)
+            with self.assertRaises(ValueError):
+                h._prepare_director_audio(job(seconds=2.5), graph())
+
+    def test_invalid_padding(self):
+        for value in [-0.1, 5.1, float("nan"), float("inf")]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                h._prepare_director_audio(job(audio_end_padding=value), graph())
 
     def test_reject_truncation(self):
         with patch.object(h, "_read_audio_source", return_value=b"recording"), \
