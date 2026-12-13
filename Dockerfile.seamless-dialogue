@@ -1,0 +1,2 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:precise-duration-test
+COPY handler.py /opt/serverless/handler.py
