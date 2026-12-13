@@ -67,6 +67,82 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(g["147:18"]["inputs"]["audio_latent"], ["724", 3])
         self.assertEqual(g["148:2"]["inputs"]["audio"], ["724", 7])
 
+    def test_loop_uses_same_image_at_both_ends(self):
+        g = graph()
+        j = job(loop=True)
+        with patch.object(h, "_read_audio_source", return_value=b"recording"), \
+             patch.object(h, "_audio_seconds", return_value=2.057):
+            prepared, audio = h._prepare_director_audio(j, g)
+        self.assertNotIn("last_frame", j)
+        self.assertEqual(prepared["last_frame"], "image")
+        self.assertEqual(round(prepared["seconds"] * 24), 81)
+        with patch.object(h, "_upload", return_value="image.png") as upload, \
+             patch.object(h, "_media_bytes", return_value=b"image"):
+            h._build_director_timeline(g, prepared, audio)
+        self.assertEqual(upload.call_count, 1)
+        inp = g["724"]["inputs"]
+        td = json.loads(inp["timeline_data"])
+        first, last = td["segments"]
+        self.assertFalse(first["isEndFrame"])
+        self.assertTrue(last["isEndFrame"])
+        self.assertEqual(first["imageFile"], last["imageFile"])
+        self.assertEqual(first["start"], 0)
+        self.assertEqual(last["start"], 56)
+        self.assertEqual(last["start"] + last["length"] - 1, 80)
+        self.assertEqual(inp["segment_lengths"], "56,25")
+        self.assertEqual(inp["guide_strength"], "1.0,1.0")
+        self.assertEqual(inp["duration_frames"], 81)
+        self.assertEqual(td["audioSegments"][0]["length"], 50)
+        self.assertEqual(g["148:2"]["inputs"]["audio"], ["724", 7])
+
+    def test_distinct_first_last(self):
+        g = graph()
+        j = job(images=[], first_frame="first", last_frame="last",
+                audio_end_padding=0.25)
+        with patch.object(h, "_read_audio_source", return_value=b"recording"), \
+             patch.object(h, "_audio_seconds", return_value=2.057):
+            prepared, audio = h._prepare_director_audio(j, g)
+        self.assertEqual(prepared["images"], ["first"])
+        with patch.object(h, "_upload", side_effect=["first.png", "last.png"]) as upload, \
+             patch.object(h, "_media_bytes", side_effect=[b"first", b"last"]):
+            h._build_director_timeline(g, prepared, audio)
+        self.assertEqual(upload.call_count, 2)
+        td = json.loads(g["724"]["inputs"]["timeline_data"])
+        first, last = td["segments"]
+        self.assertEqual(first["imageFile"], "first.png")
+        self.assertEqual(last["imageFile"], "last.png")
+        self.assertTrue(last["isEndFrame"])
+        self.assertEqual(last["start"] + last["length"] - 1, 64)
+
+    def test_reference_validation(self):
+        self.assertEqual(h._director_audio_frames(job(images=["a", "b"])), ("a", "b"))
+        self.assertEqual(h._director_audio_frames(job(images=[], first_frame="a")), ("a", None))
+        self.assertEqual(h._director_audio_frames(job(first_frame="image", last_frame="image", loop=True)),
+                         ("image", "image"))
+        for j in [job(loop=True, last_frame="other"), job(loop="true"),
+                  job(first_frame="other"), job(images=["a", "b", "c"]),
+                  job(images=[], last_frame="b"), job(last_frame="")]:
+            with self.subTest(job=j), self.assertRaises(ValueError):
+                h._director_audio_frames(j)
+        with self.assertRaises(ValueError):
+            h._prepare_director_audio({"images": ["a"], "loop": True}, graph())
+
+    def test_zero_padding_still_has_final_guide(self):
+        g = graph()
+        with patch.object(h, "_read_audio_source", return_value=b"recording"), \
+             patch.object(h, "_audio_seconds", return_value=25/24):
+            prepared, audio = h._prepare_director_audio(
+                job(loop=True, audio_start=0, audio_end_padding=0), g)
+        with patch.object(h, "_upload", return_value="image.png"), \
+             patch.object(h, "_media_bytes", return_value=b"image"):
+            h._build_director_timeline(g, prepared, audio)
+        inp = g["724"]["inputs"]
+        td = json.loads(inp["timeline_data"])
+        self.assertEqual(inp["duration_frames"], 25)
+        self.assertEqual(inp["segment_lengths"], "24,1")
+        self.assertEqual(td["audioSegments"][0]["length"], 25)
+        self.assertEqual(td["segments"][1]["start"], 24)
+
     def test_short_recordings(self):
         for duration, frames in [(1, 41), (2, 65), (2.057, 65), (3, 89), (4, 113)]:
             with self.subTest(duration=duration), \
