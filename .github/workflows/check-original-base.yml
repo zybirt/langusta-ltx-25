@@ -1,0 +1,20 @@
+name: Check original RunPod image access
+
+on:
+  push:
+    branches:
+      - feature/original-base
+    paths:
+      - .github/workflows/check-original-base.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check anonymous manifest access (no GPU or image download)
+        run: docker manifest inspect registry.runpod.net/huchukato-runpod-ltx-25-main-dockerfile_1439317341_hub:0d2d77677
