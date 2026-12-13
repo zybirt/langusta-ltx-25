@@ -856,6 +856,16 @@ def _apply_director_postprocessing(prompt, job):
             "class_type": "UpscalerTensorrt",
             "inputs": {"images": frames, "upscaler_trt_model": ["langusta_upscale_model", 0],
                        "resize_to": target, "batch_size": 1}}
+        if target in ("1080p", "2K", "4K"):
+            # Upstream fixed presets force landscape dimensions. Resolve the
+            # custom dimensions from the decoded frames, not requested size.
+            nodes["langusta_upscale_size"] = {
+                "class_type": "LangustaUpscaleSize",
+                "inputs": {"images": original_frames, "target": target}}
+            nodes["langusta_upscale"]["inputs"].update({
+                "resize_to": "custom",
+                "resize_width": ["langusta_upscale_size", 0],
+                "resize_height": ["langusta_upscale_size", 1]})
         frames = ["langusta_upscale", 0]
     if use_rife:
         # RIFE emits (N-1)*M+1 frames. Repeat the last frame M-1 times
