@@ -10,6 +10,9 @@ Job input:
     "prompt":   "...",                             # enhancer text (wildcards ok)
     "seconds":  5,                                 # 5 | 10 | 20
     "images":   ["https://... or base64"],         # optional, fills LoadImage nodes in id order
+    "audio_url": "https://langusta.app/...wav",    # optional Director lipsync
+    "audio_file": "dialogue.wav",                 # alternative to audio_url, under audio directory
+    "lipsync": true, "auto_duration": true, "audio_start": 0.25,
     "vl_preset": "LTX › NSFW Loop",                # optional QwenVL preset override
     "enhance":  false,                             # optional, skips the QwenVL (passthrough)
     "image_size": "1344x768",                      # optional explicit size
@@ -26,6 +29,8 @@ no images → the same QwenVL text-only with the image re-injections dropped
 import asyncio
 import base64
 import glob
+import io
+import math
 import json
 import os
 import random
@@ -35,6 +40,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import urllib.error
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -175,10 +181,132 @@ async def _ensure_comfy():
         raise RuntimeError(f"ComfyUI failed to boot: {_BOOT_ERR} (see /workspace/comfy.log)")
 
 
+def _retry_download(read):
+    """Retry transient network errors, not invalid input or permanent HTTP errors."""
+    for attempt in range(3):
+        try:
+            return read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
+
+
 def _media_bytes(value):
     if isinstance(value, str) and value.startswith("http"):
-        return urllib.request.urlopen(value, timeout=120).read()
+        def read():
+            with urllib.request.urlopen(value, timeout=120) as response:
+                return response.read()
+        return _retry_download(read)
     return base64.b64decode(value)
+
+
+# Langusta: opt-in external audio for Director only. Existing params-based
+# requests are unchanged. Restrict new downloads to operator-trusted hosts.
+_AUDIO_MAX_BYTES = 10 * 1024 * 1024
+_AUDIO_MAX_SECONDS = 20
+
+
+class _NoAudioRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("audio_url redirects are not allowed")
+
+
+def _read_audio_source(job):
+    url, file = job.get("audio_url"), job.get("audio_file")
+    if bool(url) == bool(file):
+        raise ValueError("Supply exactly one of audio_url or audio_file")
+    if url:
+        if not isinstance(url, str):
+            raise ValueError("audio_url must be a URL string")
+        p = urllib.parse.urlsplit(url)
+        hosts = {h.strip().lower() for h in os.environ.get(
+            "LANGUSTA_AUDIO_HOSTS", "langusta.app").split(",") if h.strip()}
+        if (p.scheme != "https" or p.hostname not in hosts or p.username
+                or p.password or p.port not in (None, 443) or p.fragment):
+            raise ValueError("audio_url must be HTTPS on a trusted audio host")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoAudioRedirect())
+        def read():
+            with opener.open(url, timeout=30) as response:
+                return response.read(_AUDIO_MAX_BYTES + 1)
+        data = _retry_download(read)
+    else:
+        if not isinstance(file, str):
+            raise ValueError("audio_file must be a path string")
+        root = Path(os.environ.get("LANGUSTA_AUDIO_DIR", "/runpod-volume/audio")).resolve()
+        path = (root / file).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("audio_file must be a regular file inside the audio directory")
+        with path.open("rb") as f:
+            data = f.read(_AUDIO_MAX_BYTES + 1)
+    if not data or len(data) > _AUDIO_MAX_BYTES:
+        raise ValueError("Audio must be nonempty and at most 10 MiB")
+    return data
+
+
+def _audio_seconds(data):
+    # Director already uses PyAV to decode the same in-memory audio. Count
+    # decoded samples rather than trusting duration metadata in MP3 headers.
+    import av
+    seconds = 0.0
+    with av.open(io.BytesIO(data)) as container:
+        if not set(container.format.name.split(",")).intersection({"wav", "mp3"}):
+            raise ValueError("Only WAV and MP3 audio are supported")
+        if not container.streams.audio:
+            raise ValueError("No audio stream found")
+        for frame in container.decode(container.streams.audio[0]):
+            seconds += frame.samples / frame.sample_rate
+            if seconds > _AUDIO_MAX_SECONDS + 1e-6:
+                raise ValueError("Audio exceeds 20 seconds")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Audio contains no decodable samples")
+    return seconds
+
+
+def _prepare_director_audio(job, graph):
+    """Opt-in single-image lipsync. Return a copied job and timeline settings."""
+    if not (job.get("audio_url") or job.get("audio_file") or job.get("lipsync")):
+        return job, None
+    if job.get("lipsync") is False:
+        raise ValueError("External audio requires lipsync enabled")
+    if not any(n.get("class_type") == "LTXDirector" for n in graph.values()):
+        raise ValueError("External audio requires the LTX Director workflow")
+    if not isinstance(job.get("images"), list) or len(job["images"]) != 1:
+        raise ValueError("External audio currently requires exactly one image")
+    if job.get("segment_seconds"):
+        raise ValueError("segment_seconds is not supported with external audio")
+    fps = job.get("fps", 24)
+    if fps != 24:
+        raise ValueError("External audio currently supports 24 FPS only")
+    delay = float(job.get("audio_start", 0.25))
+    if not math.isfinite(delay) or not 0 <= delay <= 5:
+        raise ValueError("audio_start must be between 0 and 5 seconds")
+    data = _read_audio_source(job)
+    duration = _audio_seconds(data)
+    start_frame = round(delay * fps)
+    audio_frames = math.ceil(duration * fps - 1e-6)
+    needed = start_frame + audio_frames
+    if job.get("auto_duration") is True or job.get("seconds") is None:
+        # Keep the proven five-second minimum and integer seconds.
+        seconds = max(5, math.ceil((needed + fps * 0.25) / fps))
+    else:
+        seconds = float(job["seconds"])
+        if not math.isfinite(seconds) or not seconds.is_integer():
+            raise ValueError("seconds must be a whole number for external audio")
+        seconds = int(seconds)
+    if not 5 <= seconds <= 20 or needed > seconds * fps:
+        raise ValueError("External audio requires a 5–20 second video that fits the recording")
+    job = dict(job, seconds=seconds, fps=fps)
+    job.setdefault("enhance", False)
+    job.setdefault("upscale", False)
+    job.setdefault("rife", False)
+    job.setdefault("image_size", "768x1344")
+    return job, {"start": start_frame, "length": audio_frames,
+                 "audioB64": base64.b64encode(data).decode("ascii")}
 
 
 def _upload(filename, data):
@@ -456,7 +584,7 @@ def _patch(prompt, job):
 
 
 
-def _build_director_timeline(prompt, job):
+def _build_director_timeline(prompt, job, audio=None):
     """ForgeHub mode for the LTX 2.5 Director: stills + per-segment prompts in,
     timeline_data JSON out. Segments text is |-separated (one prompt per still,
     same format the Director's own relay uses); seconds is a comma list or empty
@@ -503,6 +631,32 @@ def _build_director_timeline(prompt, job):
         "segments": segments, "motionSegments": [], "audioSegments": [],
     }
     inp = director.setdefault("inputs", {})
+    if audio is not None:
+        # Same graph links as the validated manual lipsync request.
+        # Fail explicitly if a future synced workflow changes its topology.
+        director_id = next(k for k, v in prompt.items() if v is director)
+        concat = prompt.get("147:18", {})
+        saver = prompt.get("148:2", {})
+        if (director_id != "724" or concat.get("class_type") != "LTXVConcatAVLatent"
+                or saver.get("class_type") != "CreateVideo"):
+            raise ValueError("Director graph changed; external audio wiring needs review")
+        td["audioSegments"] = [dict(audio, id="audio1", trimStart=0)]
+        td["inpaint_audio"] = False
+        td["motionTrackEnabled"] = False
+        segments[0]["prompt"] = texts[0] if texts else str(job.get("prompt") or "")
+        size = re.fullmatch(r"(\d+)\s*x\s*(\d+)", str(job["image_size"]))
+        if not size:
+            raise ValueError("image_size must be WIDTHxHEIGHT for external audio")
+        width, height = map(int, size.groups())
+        if min(width, height) < 32 or max(width, height) > 2048 or width % 32 or height % 32:
+            raise ValueError("External audio dimensions must be multiples of 32, at most 2048")
+        inp.update(use_custom_audio=True, inpaint_audio=False, override_audio=False,
+                   use_custom_motion=False, guide_strength="1.0",
+                   custom_width=width, custom_height=height,
+                   global_prompt=td["global_prompt"], start_frame=0, start_second=0,
+                   end_frame=start, end_second=start / fps, duration_seconds=start / fps)
+        concat["inputs"]["audio_latent"] = [director_id, 3]
+        saver["inputs"]["audio"] = [director_id, 7]
     inp["timeline_data"] = json.dumps(td)
     inp["segment_lengths"] = ",".join(str(s["length"]) for s in segments)
     inp["duration_frames"] = start
@@ -843,13 +997,13 @@ async def handler(job):
     # _patch uploads input media (blocking, up to minutes for video) — run it
     # off-thread so a cancel signal can still be delivered during uploads.
     if isinstance(inputs.get("prompt_graph"), dict):
-        # Raw API-format graph shipped inside the job (ForgeHub mode): the same
-        # _patch applies — media upload, vl_preset, duration, size, toggles.
-        prompt = await asyncio.to_thread(_patch, inputs["prompt_graph"], inputs)
+        # Raw API-format graph shipped inside the job (ForgeHub mode).
+        wf = inputs["prompt_graph"]
     else:
         wf = _load_workflow(inputs.get("workflow") or "")
-        prompt = await asyncio.to_thread(_patch, wf, inputs)
-    prompt = _build_director_timeline(prompt, inputs)
+    inputs, audio = await asyncio.to_thread(_prepare_director_audio, inputs, wf)
+    prompt = await asyncio.to_thread(_patch, wf, inputs)
+    prompt = await asyncio.to_thread(_build_director_timeline, prompt, inputs, audio)
     prompt = _apply_node_params(prompt, inputs.get("params"))
     prompt = _inject_loras(prompt, inputs.get("loras"))
     print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
