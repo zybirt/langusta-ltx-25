@@ -1,0 +1,4 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:no-enhance-sha-8865989cb4c974bc1c58865fc3e101cc6e6e4e81
+COPY handler.py /opt/serverless/handler.py
+COPY serverless-entrypoint.sh /opt/serverless/entrypoint.sh
+RUN chmod +x /opt/serverless/entrypoint.sh

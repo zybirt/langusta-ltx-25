@@ -185,6 +185,9 @@ def _wait_prep():
     deadline = time.time() + PREP_TIMEOUT_S
     while not os.path.exists(PREP_DONE) and time.time() < deadline:
         time.sleep(2)
+    if os.environ.get("MODEL_SOURCE") == "hf_cache":
+        if not os.path.exists(PREP_DONE) or os.path.exists(PREP_DONE + ".failed"):
+            raise RuntimeError("HF cache preparation failed or timed out; inspect [hf-cache] worker logs")
 
 
 def _boot_in_bg():
@@ -1071,7 +1074,7 @@ def _collect_outputs(history_entry, prompt, job, inline_used):
 
 
 # ── LoRA management ops (bypass the ComfyUI queue) ────────────────────────────
-LORAS_DIR = "/runpod-volume/models/loras"
+LORAS_DIR = os.path.join(os.environ.get("LANGUSTA_MODELS_DIR", "/runpod-volume/models"), "loras")
 
 
 def _lora_list():
@@ -1236,8 +1239,11 @@ async def handler(job):
             "comfyui_error": str(_BOOT_ERR) if _BOOT_ERR else None,
             "workflows": sorted({p.name for d in (WF_SYNC_DIR, WORKFLOWS_DIR) for p in d.glob("*.json")}),
             "volume_mounted": os.path.isdir("/runpod-volume"),
+            "model_source": os.environ.get("MODEL_SOURCE", "network"),
         }
     op = inputs.get("op")
+    if os.environ.get("MODEL_SOURCE") == "hf_cache" and op in ("lora_delete", "lora_download"):
+        raise ValueError("HF cache is read-only; update the Hugging Face repository and endpoint revision")
     if op == "lora_list":
         return {"loras": _lora_list()}
     if op == "lora_delete":
