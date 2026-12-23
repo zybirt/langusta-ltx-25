@@ -7,24 +7,22 @@ media, queues the prompt, and returns the produced media as base64.
 Job input:
   {
     "workflow": "LTX25-Loop-ABCBA.json",           # synced from ForgeHub at boot
-    "prompt":   "...",                             # enhancer text (wildcards ok)
+    "prompt":   "...",                             # caller-authored prompt text
     "seconds":  5,                                 # 5 | 10 | 20
     "images":   ["https://... or base64"],         # optional, fills LoadImage nodes in id order
     "audio_url": "https://langusta.app/...wav",    # optional Director lipsync
     "audio_file": "dialogue.wav",                 # alternative to audio_url, under audio directory
     "lipsync": true, "auto_duration": true, "audio_start": 0.25, "audio_end_padding": 0.25,
     "first_frame": "https://...", "last_frame": "https://...", "loop": true,  # optional Director guides
-    "vl_preset": "LTX › NSFW Loop",                # optional QwenVL preset override
-    "enhance":  false,                             # optional, skips the QwenVL (passthrough)
+    "enhance":  false,                             # optional, enhancement disabled
     "image_size": "1344x768",                      # optional explicit size
     "upscale": true, "rife": true,                 # post chain toggles
     "upscale_model": "2xLexicaRRDBNet",            # optional overrides
     "upscale_target": "2K"
   }
 
-The I2VA-T2VA template serves both modes: images present → QwenVL I2V path,
-no images → the same QwenVL text-only with the image re-injections dropped
-(T2V). The "Switch to Text to Video?" boolean carries the mode on canvas.
+The I2VA-T2VA template serves both modes: images present → I2V,
+no images → text-only with the image re-injections dropped (T2V). The "Switch to Text to Video?" boolean carries the mode on canvas.
 """
 
 import asyncio
@@ -895,6 +893,48 @@ def _apply_node_params(prompt, params):
     return prompt
 
 
+def _strip_prompt_enhancers(graph, job):
+    """Langusta uses caller-authored prompts, without a GGUF enhancer.
+
+    Keep node IDs and STRING output 0 so downstream graph links still work.
+    Director's enhancer model and preset are optional inputs; omit them
+    entirely, since ComfyUI validates even inactive combo widgets.
+    """
+    if job.get("enhance") is True:
+        raise ValueError("Prompt enhancement is disabled on Langusta")
+
+    for node_id, node in graph.items():
+        class_type = node.get("class_type")
+        inputs = node.get("inputs", {})
+
+        if class_type == "QwenVL_Unified":
+            # Never silently reinterpret a new workflow's non-text outputs.
+            for consumer in graph.values():
+                for link in consumer.get("inputs", {}).values():
+                    if (isinstance(link, list) and len(link) == 2
+                            and link[0] == node_id and link[1] != 0):
+                        raise ValueError(
+                            f"Unsupported QwenVL output {link[1]} on node {node_id}"
+                        )
+            raw_prompt = inputs.get("prompt", job.get("prompt", ""))
+            if not isinstance(raw_prompt, str):
+                raise ValueError(f"Expected a string prompt on node {node_id}")
+
+            graph[node_id] = {
+                "class_type": "PrimitiveStringMultiline",
+                "inputs": {"value": raw_prompt},
+            }
+            print(f"[handler] QwenVL bypassed: {node_id}", flush=True)
+
+        elif class_type == "LTXDirector":
+            inputs = node.setdefault("inputs", {})
+            inputs["enhance"] = False
+            inputs.pop("enhancer_model", None)
+            inputs.pop("enhancer_preset", None)
+
+    return graph
+
+
 def _interrupt_prompt(prompt_id):
     """Best-effort ComfyUI abort for a cancelled job: dequeue if pending,
     interrupt if mid-flight."""
@@ -1208,6 +1248,8 @@ async def handler(job):
     if op == "lora_download":
         await _ensure_comfy()
         return await asyncio.to_thread(_lora_download, inputs)
+    if inputs.get("enhance") is True:
+        raise ValueError("Prompt enhancement is disabled on Langusta")
     # Any real workload needs ComfyUI — wait for the background boot first.
     await _ensure_comfy()
     _prune_volume_outputs()
@@ -1225,6 +1267,7 @@ async def handler(job):
     prompt = _inject_loras(prompt, inputs.get("loras"))
     prompt = _apply_director_negative(prompt, inputs)
     prompt = _apply_director_postprocessing(prompt, inputs)
+    prompt = _strip_prompt_enhancers(prompt, inputs)
     print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
     started = time.time()
     comfy_log = Path("/workspace/comfy.log")
