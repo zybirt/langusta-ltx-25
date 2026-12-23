@@ -1,0 +1,14 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:hf-cache-sha-d30615b7a09dfa8d75dc1dbd6a6ed633b502fb12
+COPY pod-api.py pod-download.py pod-entrypoint.sh /opt/serverless/
+RUN chmod +x /opt/serverless/pod-entrypoint.sh && \
+    python3 -c "from huggingface_hub import snapshot_download" && \
+    grep -Fxq 'exec python3 /opt/serverless/handler.py' /opt/serverless/entrypoint.sh && \
+    sed 's|^exec python3 /opt/serverless/handler.py$|exec python3 /opt/serverless/pod-api.py|' /opt/serverless/entrypoint.sh > /opt/serverless/pod-prep.sh && \
+    chmod +x /opt/serverless/pod-prep.sh
+ENV MODEL_SOURCE=hf_cache VOLUME_AUTOPOPULATE=false \
+    HF_MODEL_REPO=zybirt/langusta-models HF_MODEL_REVISION=d066e5a5334fea4ed49e890668d80b41f5fc3f03 \
+    HF_HOME=/runpod-volume/huggingface-cache COMFYUI_EXTRA_ARGS=--disable-mmap \
+    S3_OUTPUT_PREFIX=pod-outputs POD_PORT=8000
+EXPOSE 8000
+ENTRYPOINT ["/opt/serverless/pod-entrypoint.sh"]
+CMD []
