@@ -100,7 +100,7 @@ The example URLs are placeholders. Alternatively, replace `audio_url` with `audi
 - If `auto_duration` is true or `seconds` is omitted, each pause and the recording are rounded up to frames, then the total is rounded up to the nearest valid LTX frame count (8n+1). There is no five-second minimum. Otherwise fractional `seconds` is accepted, provided the recording and both pauses fit before grid alignment. The requested timeline is capped at 20 seconds before grid alignment (up to 481 frames at 24 FPS). Actual output duration and quality require GPU verification.
 - `LANGUSTA_AUDIO_HOSTS` is a comma-separated operator-controlled list of trusted HTTPS hostnames (default: `langusta.app`). Redirects are rejected. Only list hosts you control/trust; this is not a general-purpose URL sandbox. `LANGUSTA_AUDIO_DIR` defaults to `/runpod-volume/audio`.
 - Optional `negative_prompt` activates video-only Normalized Attention Guidance using the existing KJNodes `LTX2_NAG` before Director, keeping both CFG guiders at 1. Example: `"negative_prompt": "subtitles, captions, text overlays, watermark"`. Optional `nag_scale` (1–20, default 5), `nag_alpha` (0–1 exclusive of 0, default 0.25), `nag_tau` (0–10 exclusive of 0, default 2.5). No direct audio NAG is applied. Omit the negative prompt to preserve the original graph. Experimental: GPU validation, quality, memory and runtime must be tested.
-- The original Base64 / `params` path and non-audio workflows remain available. Do not mix external audio with conflicting manual node overrides. Workflow topology is checked against the tested Director node IDs; the upstream workflow is synced at boot and may change.
+- The original Base64 / `params` path and non-audio workflows remain available. Do not mix external audio with conflicting manual node overrides. Workflow topology is checked against the tested Director node IDs; this production image ships a fixed, checksummed workflow bundle.
 - Audio is preserved as the source for the video; audio encoding/resampling may change the bytes. Lip synchronization quality must be verified on GPU before production use.
 
 ### Director postprocessing (opt-in)
@@ -120,3 +120,10 @@ CPU regression tests: `python -m unittest discover -s tests -v`. WAV tests requi
 
 - 🎥 Video sibling: [huchukato/runpod-minimax-h3](https://github.com/huchukato/runpod-minimax-h3) (MiniMax H3 + Director)
 - 🖼 Image sibling: [huchukato/runpod-qwen21](https://github.com/huchukato/runpod-qwen21) (Qwen Image 2.1 T2I/Edit + Pony)
+
+
+## Langusta HF Cache: pinned production workflows
+
+This image bundles the five LTX 2.5 API templates from `huchukato/ForgeHub` commit `2362108419eb2cff391ae3db9219023da44b3541`. Workers never sync workflow templates from GitHub at startup. The handler verifies SHA-256 checksums before ComfyUI boot and whenever a workflow is loaded. A missing or changed template fails closed. `action: health` returns `workflow_source: bundled` and `workflow_revision`.
+
+To update workflows, review the upstream changes, replace the bundled JSON files, update `WORKFLOW_REVISION` and `WORKFLOW_HASHES`, run CPU regression tests and smoke-test external audio, loop, NAG, RIFE, and silent I2V on GPU before switching production to the new immutable SHA image tag. Legacy `FORGEHUB_BRANCH` and `FORGEHUB_REPO` settings no longer select templates. This image derives from the existing HF-cache SHA-tagged build; to update ComfyUI, dependencies, custom nodes, or the entrypoint, build and test a new HF-cache base, then update the `FROM` reference in `Dockerfile.hf-cache-production`. Raw `prompt_graph` requests remain supported.

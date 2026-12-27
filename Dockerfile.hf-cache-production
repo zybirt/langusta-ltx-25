@@ -1,0 +1,4 @@
+FROM ghcr.io/zybirt/langusta-ltx-25:hf-cache-sha-d30615b7a09dfa8d75dc1dbd6a6ed633b502fb12
+COPY handler.py /opt/serverless/handler.py
+COPY pinned_workflows/ /opt/langusta-workflows/
+ENV WORKFLOWS_DIR=/opt/langusta-workflows

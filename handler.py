@@ -6,7 +6,7 @@ media, queues the prompt, and returns the produced media as base64.
 
 Job input:
   {
-    "workflow": "LTX25-Loop-ABCBA.json",           # synced from ForgeHub at boot
+    "workflow": "LTX25-Loop-ABCBA.json",           # bundled, version-pinned template
     "prompt":   "...",                             # caller-authored prompt text
     "seconds":  5,                                 # 5 | 10 | 20
     "images":   ["https://... or base64"],         # optional, fills LoadImage nodes in id order
@@ -28,6 +28,7 @@ no images → text-only with the image re-injections dropped (T2V). The "Switch 
 import asyncio
 import base64
 import glob
+import hashlib
 import io
 import math
 import json
@@ -48,16 +49,19 @@ import runpod
 
 COMFY_DIR = os.environ.get("COMFYUI_DIR", "/workspace/runpod-slim/ComfyUI")
 COMFY_URL = "http://127.0.0.1:8188"
-WORKFLOWS_DIR = Path(os.environ.get("WORKFLOWS_DIR", "/opt/workflows"))
+WORKFLOWS_DIR = Path(os.environ.get("WORKFLOWS_DIR", "/opt/langusta-workflows"))
 JOB_TIMEOUT_S = int(os.environ.get("JOB_TIMEOUT_S", "1800"))
 
-# Workflows boot-synced from the ForgeHub repo override the baked copies, so a
-# workflow edit lands at the next cold boot without rebuilding the image.
-FH_REPO = os.environ.get("FORGEHUB_REPO", "huchukato/ForgeHub")
-FH_BRANCH = os.environ.get("FORGEHUB_BRANCH", "main")
-FH_ENDPOINT = os.environ.get("FORGEHUB_ENDPOINT_NAME", "LTX 2.5")
-WF_SYNC_DIR = Path(os.environ.get("WF_SYNC_DIR", "/tmp/forgehub-workflows"))
-WF_SYNC_MANIFEST = WF_SYNC_DIR / ".manifest"
+# Production workflows are bundled in the image. Never download or merge
+# mutable upstream templates at boot. Update the bundle and its hashes in CI.
+WORKFLOW_REVISION = "2362108419eb2cff391ae3db9219023da44b3541"
+WORKFLOW_HASHES = {
+    "LTX25-Director.json": "4e6ef379daf8b5ebdb6ec834b4d544ed2ad59a42bc529a16fdd17a57b5349e3b",
+    "LTX25-FL2VA.json": "0ff4a820d2298d3027e011fa9f9d0040881a8b305ac174ebc29ca510f1003009",
+    "LTX25-I2VA-T2VA.json": "a7448629fe2412a7fad2f981b973e5e64538c57cd4119ab7f05e6d7f57e1ee9b",
+    "LTX25-Loop-ABCBA.json": "72d2ed7439d67aec3690749eb4e98832ae59c6452d5f8f40320ee3cfd84e658e",
+    "RelayVSR-x2-LTX.json": "8745bc9fcb64e108303c78f49fac56082452a8b954da553f6829fdffe4118aa2",
+}
 
 # Output delivery: base64 inline under these limits, S3 offload above them.
 # RunPod's job-done callback drops results over ~20MB, so keep headroom.
@@ -147,38 +151,12 @@ def _boot_comfy():
     raise RuntimeError("ComfyUI did not become ready in 600s")
 
 
-def _sync_workflows():
-    try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{FH_REPO}/git/trees/{FH_BRANCH}?recursive=1",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "forgehub-worker"})
-        tree = json.loads(urllib.request.urlopen(req, timeout=60).read())
-        raw = lambda p: f"https://raw.githubusercontent.com/{FH_REPO}/{FH_BRANCH}/{urllib.parse.quote(p, safe='/')}"
-        wanted = []
-        for entry in sorted(tree.get("tree", []), key=lambda e: e["path"]):
-            mp = entry["path"]
-            if not (mp.startswith("workflows/") and mp.endswith(".meta.json")):
-                continue
-            meta = json.loads(urllib.request.urlopen(raw(mp), timeout=60).read())
-            if meta.get("endpoint_name") == FH_ENDPOINT:
-                rf = str(meta.get("remote_file") or "").strip()
-                wanted.append(mp.rsplit("/", 1)[0] + "/" + rf if rf.endswith(".json")
-                              else mp[:-len(".meta.json")] + ".json")
-        WF_SYNC_DIR.mkdir(parents=True, exist_ok=True)
-        names = set()
-        for wp in wanted:
-            name = Path(wp).name
-            tmp = WF_SYNC_DIR / f"{name}.tmp"
-            tmp.write_bytes(urllib.request.urlopen(raw(wp), timeout=120).read())
-            os.replace(tmp, WF_SYNC_DIR / name)
-            names.add(name)
-        if WF_SYNC_MANIFEST.is_file():
-            for stale in set(WF_SYNC_MANIFEST.read_text().split()) - names:
-                (WF_SYNC_DIR / stale).unlink(missing_ok=True)
-        WF_SYNC_MANIFEST.write_text("\n".join(sorted(names)) + "\n")
-        print(f"[handler] workflow sync: {sorted(names)}", flush=True)
-    except Exception as exc:
-        print(f"[handler] workflow sync failed: {exc}", flush=True)
+def _verify_workflows():
+    """Fail closed if a bundled template is missing or changed."""
+    for name in WORKFLOW_HASHES:
+        _load_workflow(name)
+    print(f"[handler] bundled workflows: {WORKFLOW_REVISION}; "
+          f"{sorted(WORKFLOW_HASHES)}", flush=True)
 
 
 def _wait_prep():
@@ -197,7 +175,7 @@ def _boot_in_bg():
     # network volume). Real jobs wait on _BOOT_DONE via _ensure_comfy().
     global _BOOT_ERR
     try:
-        _sync_workflows()
+        _verify_workflows()
         _wait_prep()
         _boot_comfy()
     except Exception as exc:
@@ -401,21 +379,24 @@ def _upload(filename, data):
 
 
 def _load_workflow(name):
-    """Workflow templates must be saved in ComfyUI *API format* (Export API),
-    where every node is keyed by id and inputs carry widget names — the UI
-    format's positional widgets_values can't be patched reliably."""
-    dirs = [d for d in ([WF_SYNC_DIR, WORKFLOWS_DIR] if WF_SYNC_MANIFEST.is_file() else [WORKFLOWS_DIR]) if d.is_dir()]
-    for base in dirs:
-        path = base / name
-        if not path.is_file():
-            path = base / f"{name}.json"
-        if path.is_file():
-            break
-    else:
-        raise RuntimeError(f"workflow template not found: {name} (available: {sorted(p.name for d in dirs for p in d.glob('*.json'))})")
-    wf = json.loads(path.read_text())
-    if "nodes" in wf:
-        raise RuntimeError(f"{name} is a UI-format graph; re-export it with 'Export API' so widgets are named")
+    """Load only versioned, checksum-verified API-format templates."""
+    filename = name if isinstance(name, str) and name.endswith(".json") else (
+        f"{name}.json" if isinstance(name, str) else "")
+    if filename not in WORKFLOW_HASHES:
+        raise RuntimeError(
+            f"workflow template not found: {name} (available: {sorted(WORKFLOW_HASHES)})"
+        )
+    path = WORKFLOWS_DIR / filename
+    if not path.is_file():
+        raise RuntimeError(f"Bundled workflow missing: {filename}; revision {WORKFLOW_REVISION}")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != WORKFLOW_HASHES[filename]:
+        raise RuntimeError(
+            f"Bundled workflow checksum mismatch: {filename}; revision {WORKFLOW_REVISION}"
+        )
+    wf = json.loads(data)
+    if not isinstance(wf, dict) or "nodes" in wf:
+        raise RuntimeError(f"{filename} is not a ComfyUI API-format graph")
     return wf
 
 
@@ -1237,7 +1218,10 @@ async def handler(job):
             "status": "ok",
             "comfyui": "failed" if _BOOT_ERR else ("ready" if _BOOT_DONE.is_set() else "booting"),
             "comfyui_error": str(_BOOT_ERR) if _BOOT_ERR else None,
-            "workflows": sorted({p.name for d in (WF_SYNC_DIR, WORKFLOWS_DIR) for p in d.glob("*.json")}),
+            "workflows": sorted(name for name in WORKFLOW_HASHES
+                                if (WORKFLOWS_DIR / name).is_file()),
+            "workflow_source": "bundled",
+            "workflow_revision": WORKFLOW_REVISION,
             "volume_mounted": os.path.isdir("/runpod-volume"),
             "model_source": os.environ.get("MODEL_SOURCE", "network"),
         }
